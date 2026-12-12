@@ -114,6 +114,14 @@ fn full_order_by_uses_the_selected_sort_mode() {
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(text(&output.stdout), "id\n\"\"\n3\n3\n2\n1\n0\n".repeat(2));
         let log = strip_ansi(&text(&output.stderr));
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("statement output complete")
+                    && line.contains("engine_pool_peak_bytes="))
+                .count(),
+            2,
+            "{log}"
+        );
         let effective_setting = format!("sort_mode=\"{effective}\"");
         let setting_log = "ARNEB_SORT_MODE effective value";
         assert_eq!(log.matches(setting_log).count(), 1, "{log}");

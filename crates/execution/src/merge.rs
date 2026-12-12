@@ -1024,13 +1024,14 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
         order.then_with(|| left.lane.cmp(&right.lane))
     }
 
-    fn cached_head(&self, lane: usize, read: HeadKeyReader<C>) -> CachedKey {
-        self.inputs[lane]
-            .head
-            .as_ref()
-            .map_or(CachedKey::Max, |head| {
-                read(&self.comparator, &head.keys, head.row)
-            })
+    fn cached_head(
+        input: &InputCursor<C::Keys>,
+        comparator: &C,
+        read: HeadKeyReader<C>,
+    ) -> CachedKey {
+        input.head.as_ref().map_or(CachedKey::Max, |head| {
+            read(comparator, &head.keys, head.row)
+        })
     }
 
     fn poll_initialize(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ArnebError>> {
@@ -1047,7 +1048,9 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
 
         self.tree = Some(if let Some(read) = self.key_reader {
             MergeTree::Cached(LoserTree::new(
-                std::array::from_fn(|lane| self.cached_head(lane, read)),
+                std::array::from_fn(|lane| {
+                    Self::cached_head(&self.inputs[lane], &self.comparator, read)
+                }),
                 compare_cached,
             ))
         } else {
@@ -1065,12 +1068,7 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
             MergeTree::Cached(tree) => {
                 let lane = tree.winner().expect("merge winner").lane;
                 let read = self.key_reader.expect("cached key reader");
-                let key = self.inputs[lane]
-                    .head
-                    .as_ref()
-                    .map_or(CachedKey::Max, |head| {
-                        read(&self.comparator, &head.keys, head.row)
-                    });
+                let key = Self::cached_head(&self.inputs[lane], &self.comparator, read);
                 tree.replay(key, compare_cached);
             }
             MergeTree::Indexed(tree) => {

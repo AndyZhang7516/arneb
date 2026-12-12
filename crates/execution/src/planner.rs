@@ -4908,17 +4908,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_sort() {
-        let (ctx, schema) = test_context();
+    async fn merge_mode_uses_sort_exec_for_single_partition() {
+        let (mut ctx, schema) = test_context();
+        ctx.sort_mode = SortMode::Merge;
         let plan = LogicalPlan::Sort {
-            input: Box::new(LogicalPlan::TableScan {
-                table: TableReference::table("users"),
-                schema,
-                alias: None,
-                properties: Default::default(),
-                dynamic_filters_consumed: Vec::new(),
-            }),
-            order_by: vec![arneb_planner::SortExpr {
+            input: Box::new(table_scan("users", schema)),
+            order_by: vec![SortExpr {
                 expr: PlanExpr::Column {
                     index: 0,
                     name: "id".to_string(),
@@ -4929,6 +4924,7 @@ mod tests {
             }],
         };
         let exec = ctx.create_physical_plan(&plan).unwrap();
+        assert_eq!(exec.display_name(), "SortExec");
         let stream = exec.execute(0).await.unwrap();
         let batches = collect_stream(stream).await.unwrap();
         let ids = batches[0]
@@ -4940,8 +4936,7 @@ mod tests {
         assert_eq!(ids.value(4), 1);
     }
 
-    #[tokio::test]
-    async fn parallel_sort_matches_global_sort_and_preserves_topk() {
+    fn partitioned_sort(second_key: PlanExpr) -> (ExecutionContext, LogicalPlan) {
         let schema = vec![
             ColumnInfo {
                 name: "key".into(),
@@ -4989,25 +4984,33 @@ mod tests {
                 nulls_first: true,
             },
             SortExpr {
-                expr: PlanExpr::Column {
-                    index: 1,
-                    name: "id".into(),
-                    span: None,
-                },
+                expr: second_key,
                 asc: true,
                 nulls_first: false,
             },
         ];
         let logical = LogicalPlan::Sort {
-            input: Box::new(LogicalPlan::TableScan {
-                table: TableReference::table("t"),
-                schema,
-                alias: None,
-                properties: Default::default(),
-                dynamic_filters_consumed: vec![],
-            }),
+            input: Box::new(table_scan("t", schema)),
             order_by,
         };
+        (ctx, logical)
+    }
+
+    #[test]
+    fn merge_mode_uses_sort_exec_for_non_column_key() {
+        let (mut ctx, logical) = partitioned_sort(cast_key(1, "id", DataType::Int64));
+        ctx.sort_mode = SortMode::Merge;
+        let plan = ctx.create_physical_plan(&logical).unwrap();
+        assert_eq!(plan.display_name(), "SortExec");
+    }
+
+    #[tokio::test]
+    async fn parallel_sort_matches_global_sort_and_preserves_topk() {
+        let (ctx, logical) = partitioned_sort(PlanExpr::Column {
+            index: 1,
+            name: "id".into(),
+            span: None,
+        });
         let pool = Arc::new(UnboundedMemoryPool::new());
         let mut ctx = ctx.with_memory_pool(pool.clone());
         ctx.sort_mode = SortMode::Sort;
@@ -5023,7 +5026,7 @@ mod tests {
         let actual = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
-        let actual = arrow::compute::concat_batches(&arrow_schema, &actual).unwrap();
+        let actual = arrow::compute::concat_batches(&expected[0].schema(), &actual).unwrap();
         assert_eq!(&actual, &expected[0]);
         assert_eq!(pool.reserved(), 0);
 

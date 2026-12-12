@@ -251,9 +251,64 @@ impl RecordBatchStream for SortedStream {
 mod tests {
     use super::*;
     use crate::task_guard::tests::{dropped_soon, StalledExec};
-    use arneb_common::memory_pool::UnboundedMemoryPool;
+    use arneb_common::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+    use arneb_common::stream::stream_from_batches;
     use arneb_planner::PlanExpr;
+    use arrow::array::{ArrayRef, Int64Array};
     use std::time::Duration;
+
+    fn order_by_id() -> SortExpr {
+        SortExpr {
+            expr: PlanExpr::Column {
+                index: 0,
+                name: "id".into(),
+                span: None,
+            },
+            asc: true,
+            nulls_first: false,
+        }
+    }
+
+    fn id_batch() -> RecordBatch {
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values((0..1024).rev()));
+        RecordBatch::try_from_iter([("id", ids)]).unwrap()
+    }
+
+    async fn assert_sort_exhausted(batches: Vec<RecordBatch>, limit: usize, expected_peak: usize) {
+        let pool = Arc::new(GreedyMemoryPool::new(limit));
+        let stream = stream_from_batches(batches[0].schema(), batches);
+        let (batches, reservation) =
+            collect_stream_pool_tracked(stream, pool.clone(), "PartitionSortExec")
+                .await
+                .unwrap();
+        let live = Arc::new(());
+        let result = materialize_sorted(
+            batches,
+            reservation,
+            &[order_by_id()],
+            pool.clone(),
+            &Arc::downgrade(&live),
+        );
+        assert!(matches!(result, Err(ExecutionError::ResourceExhausted(_))));
+        assert_eq!(pool.reserved_peak(), expected_peak);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn partition_sort_releases_input_when_concat_exceeds_budget() {
+        let batches = vec![id_batch(), id_batch()];
+        let input_bytes = batches.iter().map(record_batch_bytes).sum();
+        assert_sort_exhausted(batches, input_bytes, input_bytes).await;
+    }
+
+    #[tokio::test]
+    async fn partition_sort_releases_input_and_indices_when_take_exceeds_budget() {
+        // A single batch skips concat. Its indices fit, but the take result does not.
+        let batch = id_batch();
+        let input_bytes = record_batch_bytes(&batch);
+        let index_bytes = batch.num_rows() * std::mem::size_of::<u32>();
+        assert_sort_exhausted(vec![batch], 2 * input_bytes, input_bytes + index_bytes).await;
+    }
 
     #[tokio::test]
     async fn cancelling_started_sort_releases_its_reservation() {
@@ -296,20 +351,7 @@ mod tests {
     async fn cancelling_open_drops_pending_partition_scans() {
         let (input, dropped) = StalledExec::new(4);
         let pool = Arc::new(UnboundedMemoryPool::new());
-        let exec = parallel_sort(
-            input,
-            vec![SortExpr {
-                expr: PlanExpr::Column {
-                    index: 0,
-                    name: "id".into(),
-                    span: None,
-                },
-                asc: true,
-                nulls_first: false,
-            }],
-            pool.clone(),
-            2,
-        );
+        let exec = parallel_sort(input, vec![order_by_id()], pool.clone(), 2);
 
         assert!(
             tokio::time::timeout(Duration::from_millis(50), exec.execute(0))

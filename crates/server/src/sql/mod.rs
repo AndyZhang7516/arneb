@@ -339,7 +339,7 @@ impl Session {
             rows,
             first_batch_ms = first_batch_ms.unwrap_or(0),
             elapsed_ms = started.elapsed().as_millis() as u64,
-            pool_peak_bytes = self.conn.engine().memory_pool().reserved_peak(),
+            engine_pool_peak_bytes = self.conn.engine().memory_pool().reserved_peak(),
             "statement output complete"
         );
         Ok(())
